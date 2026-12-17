@@ -84,6 +84,9 @@ jobs:
           ASSET="llama-server-cuda-sm${{ matrix.sm }}-linux-x64.tar.gz"
           mkdir -p dist/bin
           cp src/build/bin/llama-server dist/bin/
+          # bundle the CUDA runtime libs it links to (Colab's CUDA version may differ)
+          ldd src/build/bin/llama-server | awk '/cuda|cublas/ {print $3}' | xargs -r -I{} cp -L {} dist/bin/
+          ls -la dist/bin
           curl -fsSL -o dist/bin/cloudflared \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x dist/bin/*

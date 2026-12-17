@@ -1,70 +1,77 @@
-# .github/workflows/build-llama-server.yml
+# Builds llama.cpp's llama-server with CUDA on GitHub Actions (free for public repos)
+# and publishes a GitHub Release. One parallel job per Colab GPU type, so it is fast.
+# The notebook downloads the file that matches its GPU.
 #
-# Compiles llama.cpp's llama-server with CUDA for every Colab GPU
-# (T4 sm75, A100 sm80, A10/RTX sm86, L4 sm89, H100 sm90) and publishes it
-# as a GitHub Release. The Colab notebook downloads this one file and starts
-# serving. It never compiles anything itself.
-#
-# Run it from: GitHub → Actions → "Build llama-server" → Run workflow
-# (optional: enter a llama.cpp tag such as b7000; empty = latest release).
+# Runs automatically: when this file changes, and every Monday (latest llama.cpp).
+# Manually: Actions -> "Build llama-server" -> Run workflow.
 
 name: Build llama-server
 
 on:
-  push:                     # first push of this file builds automatically
+  push:
     branches: [main]
     paths: [".github/workflows/build-llama-server.yml"]
+  schedule:
+    - cron: "17 2 * * 1"          # Mondays 02:17 UTC
   workflow_dispatch:
     inputs:
       llama_cpp_ref:
-        description: "llama.cpp tag/branch/commit (empty = latest release)"
+        description: "llama.cpp tag (empty = latest)"
         required: false
         default: ""
-      cuda_archs:
-        description: "CUDA architectures"
-        required: false
-        default: "75;80;86;89;90"
 
 permissions:
   contents: write
 
-env:
-  ASSET: llama-server-cuda-linux-x64.tar.gz
+concurrency:
+  group: build-llama-server
+  cancel-in-progress: true
 
 jobs:
-  build:
-    runs-on: ubuntu-22.04
-    container: nvidia/cuda:12.4.1-devel-ubuntu22.04   # CUDA 12.4 runs on Colab's current drivers
-    timeout-minutes: 180
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.v.outputs.ref }}
     steps:
-      - name: Install build tools
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REF="${{ github.event.inputs.llama_cpp_ref }}"
+          [ -z "$REF" ] && REF=$(gh api repos/ggml-org/llama.cpp/releases/latest --jq .tag_name)
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "llama.cpp $REF"
+
+  build:
+    needs: version
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { sm: "75", gpu: "T4" }
+          - { sm: "80", gpu: "A100" }
+          - { sm: "89", gpu: "L4" }
+          - { sm: "90", gpu: "H100" }
+    steps:
+      - name: Install tools
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git cmake ninja-build build-essential ca-certificates curl jq
+            git cmake ninja-build build-essential ca-certificates curl
 
-      - name: Resolve llama.cpp version
-        id: ver
-        run: |
-          REF="${{ github.event.inputs.llama_cpp_ref }}"
-          if [ -z "$REF" ]; then
-            REF=$(curl -fsSL https://api.github.com/repos/ggml-org/llama.cpp/releases/latest | jq -r .tag_name)
-          fi
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
-          echo "Building llama.cpp $REF"
+      - name: Fetch llama.cpp ${{ needs.version.outputs.ref }}
+        run: git clone --depth 1 --branch "${{ needs.version.outputs.ref }}" https://github.com/ggml-org/llama.cpp src
 
-      - name: Fetch source
-        run: |
-          git clone --depth 1 --branch "${{ steps.ver.outputs.ref }}" https://github.com/ggml-org/llama.cpp src \
-          || (git clone https://github.com/ggml-org/llama.cpp src && git -C src checkout "${{ steps.ver.outputs.ref }}")
-
-      - name: Compile (CUDA)
+      - name: Compile for ${{ matrix.gpu }} (sm_${{ matrix.sm }})
         working-directory: src
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DGGML_CUDA=ON \
-            -DCMAKE_CUDA_ARCHITECTURES="${{ github.event.inputs.cuda_archs || '75;80;86;89;90' }}" \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.sm }}" \
             -DGGML_NATIVE=OFF \
             -DBUILD_SHARED_LIBS=OFF \
             -DLLAMA_CURL=OFF \
@@ -72,32 +79,40 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF
           cmake --build build --target llama-server -j "$(nproc)"
 
-      - name: Package (llama-server + cloudflared)
+      - name: Package
         run: |
+          ASSET="llama-server-cuda-sm${{ matrix.sm }}-linux-x64.tar.gz"
           mkdir -p dist/bin
           cp src/build/bin/llama-server dist/bin/
           curl -fsSL -o dist/bin/cloudflared \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x dist/bin/*
-          cat > dist/BUILD_INFO.txt <<EOF
-          llama.cpp: ${{ steps.ver.outputs.ref }}
-          cuda: 12.4.1
-          archs: ${{ github.event.inputs.cuda_archs || '75;80;86;89;90' }}
-          built: $(date -u +%Y-%m-%dT%H:%M:%SZ)
-          commit: ${{ github.sha }}
-          EOF
-          dist/bin/llama-server --version 2>&1 | head -n 3 >> dist/BUILD_INFO.txt || true
+          printf 'llama.cpp: %s\ngpu: %s (sm_%s)\ncuda: 12.4.1\nbuilt: %s\n' \
+            "${{ needs.version.outputs.ref }}" "${{ matrix.gpu }}" "${{ matrix.sm }}" "$(date -u +%FT%TZ)" > dist/BUILD_INFO.txt
           tar -C dist -czf "$ASSET" .
           sha256sum "$ASSET" > "$ASSET.sha256"
-          cat dist/BUILD_INFO.txt
 
-      - name: Publish release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: server-${{ steps.ver.outputs.ref }}-${{ github.run_number }}
-          name: llama-server ${{ steps.ver.outputs.ref }} (CUDA)
-          body: Prebuilt CUDA llama-server for Colab (T4 / A100 / L4 / H100) with cloudflared. llama.cpp ${{ steps.ver.outputs.ref }}.
+          name: sm${{ matrix.sm }}
+          path: llama-server-cuda-sm*
+
+  release:
+    needs: [version, build]
+    if: ${{ !cancelled() }}        # publish whatever GPU builds succeeded
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: server-${{ needs.version.outputs.ref }}-${{ github.run_number }}
+          name: llama-server ${{ needs.version.outputs.ref }} (CUDA)
+          body: |
+            Prebuilt CUDA llama-server + cloudflared for Colab, llama.cpp ${{ needs.version.outputs.ref }}.
+            One file per GPU: sm75 = T4, sm80 = A100, sm89 = L4, sm90 = H100.
           make_latest: true
-          files: |
-            ${{ env.ASSET }}
-            ${{ env.ASSET }}.sha256
+          files: dist/*
